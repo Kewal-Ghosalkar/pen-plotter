@@ -1,0 +1,117 @@
+int pwm = 140;
+long count = 0;
+float sum = 0.0f;
+float sumSq = 0.0f;
+float minn = 10000.0f;
+float maxx = -10000.0f;
+void loop() {
+    if (x > 1300) {
+        while (x > 300) {
+            setXDir(0);
+            ledcWrite(XCHAN, 200);
+        }
+        lastLoop = micros() + 100000;
+        ledcWrite(XCHAN, 0);
+
+        float mean = sum / count;
+        float variance = (sumSq / count) - (mean * mean);
+        float stddev = sqrt(variance);
+
+        Serial.printf("PWM: %d, Samples: %d, mean: %.2f, std: %.2f, min: %.2f, max: %.2f\n\r", pwm, count, mean, stddev, minn, maxx);
+        sum = 0.0f;
+        sumSq = 0.0f;
+        minn = 10000.0;
+        maxx = -10000.0;
+        count = 0;
+
+        pwm += 1;
+    }
+    else {
+        setXDir(1);
+        ledcWrite(XCHAN, pwm);
+    }
+
+
+    if (micros() - lastLoop > 5000) {
+        updateVel();
+
+        if (x > 500) {
+            count++;
+            sum += xv;
+            sumSq += xv * xv;
+
+            if (xv < minn) {
+                minn = xv;
+            }
+            if (xv > maxx) {
+                maxx = xv;
+            }
+        }
+
+        lastLoop = micros();
+    }
+}
+
+
+// Y calibration: 300 to 3300
+int pwm = 100;
+long count = 0;
+float sum = 0.0f;
+float sumSq = 0.0f;
+float minn = 10000.0f;
+float maxx = -10000.0f;
+
+void loop() {
+    if (y > 3300) {
+        while (y > 300) {
+            setYDir(0);
+            ledcWrite(YCHAN, 200);   // return speed
+        }
+
+        ledcWrite(YCHAN, 0);
+        delay(100);
+
+        float mean = sum / count;
+        float variance = (sumSq / count) - (mean * mean);
+        float stddev = sqrt(max(variance, 0.0f));
+
+        Serial.printf(
+            "PWM: %d, Samples: %ld, mean: %.2f, std: %.2f, min: %.2f, max: %.2f\n\r",
+            pwm, count, mean, stddev, minn, maxx
+        );
+
+        sum = 0.0f;
+        sumSq = 0.0f;
+        minn = 10000.0f;
+        maxx = -10000.0f;
+        count = 0;
+
+        yv = 0;
+        oy = y;
+        lastVTime = micros();
+        lastLoop = micros() + 100000;
+
+        pwm += 10;
+    }
+    else {
+        setYDir(1);
+        ledcWrite(YCHAN, pwm);
+    }
+
+    if (micros() - lastLoop > 5000) {
+        updateVel();
+
+        // Serial.printf("Y: %d, yv: %.1f\n\r", y, yv);
+
+        if (y > 500 && y < 3200) {
+            count++;
+            sum += yv;
+            sumSq += yv * yv;
+
+            if (yv < minn) minn = yv;
+            if (yv > maxx) maxx = yv;
+        }
+
+        lastLoop = micros();
+    }
+}

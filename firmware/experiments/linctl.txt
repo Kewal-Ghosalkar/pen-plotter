@@ -1,0 +1,256 @@
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include "pins.h"
+
+#define PEN_DIS_ANGLE 40
+#define PEN_UP_ANGLE 70
+#define PEN_DOWN_ANGLE 90
+
+#define XCHAN 8
+#define YCHAN 9
+
+#define YSENOFF 1769
+
+#define XMINPWM 30
+#define YMINPWM 42
+
+#define KPX 0.1
+#define KDX 0
+#define KPY 0.5
+#define KDY 0
+
+const int pwmFreq = 100;
+const int pwmResolution = 8;
+
+Servo ps;
+
+volatile int x;
+volatile int y;
+
+void IRAM_ATTR xEncIsr() {
+    bool val1, val2;
+    val1 = (bool)(GPIO.in1.val & ((long)1 << (XEA-32)));
+    val2 = (bool)(GPIO.in1.val & ((long)1 << (XEB-32)));
+
+    if (val1 == val2)   x++;
+    else if (val1 != val2) x--;
+}
+
+void IRAM_ATTR yEncIsr() {
+    bool val1, val2;
+    val1 = (bool)(GPIO.in1.val & ((long)1 << (YEA-32)));
+    val2 = (bool)(GPIO.in1.val & ((long)1 << (YEB-32)));
+
+    if (val1 == val2)   y--;
+    else if (val1 != val2) y++;
+
+}
+
+void IRAM_ATTR xLimIsr() {
+    x = 0;
+}
+
+void IRAM_ATTR ySenIsr() {
+    y = YSENOFF;
+}
+
+
+void pinSetup() {
+    pinMode(XDA, OUTPUT);
+    pinMode(XDB, OUTPUT);
+    pinMode(YDA, OUTPUT);
+    pinMode(YDB, OUTPUT);
+
+    ledcSetup(XCHAN, pwmFreq, pwmResolution);
+    ledcAttachPin(XSP, XCHAN);
+
+    ledcSetup(YCHAN, pwmFreq, pwmResolution);
+    ledcAttachPin(YSP, YCHAN);
+
+    ps.attach(SRVO);
+
+    pinMode(XEA, INPUT_PULLDOWN);
+    pinMode(XEB, INPUT_PULLDOWN);
+    pinMode(YEA, INPUT);
+    pinMode(YEB, INPUT);
+    pinMode(XLIM, INPUT_PULLUP);
+    pinMode(YSEN, INPUT);
+}
+
+void interruptSetup() {
+    attachInterrupt(digitalPinToInterrupt(XEA), xEncIsr, RISING);
+    attachInterrupt(digitalPinToInterrupt(XLIM), xLimIsr, FALLING);
+
+    attachInterrupt(digitalPinToInterrupt(YEA), yEncIsr, RISING);
+    attachInterrupt(digitalPinToInterrupt(YSEN), ySenIsr, RISING);
+}
+
+// true = forward
+// false = backwards
+void setXDir(bool dir) {
+    digitalWrite(XDA, dir);
+    digitalWrite(XDB, !dir);
+}
+
+// true = forward
+// false = backwards
+void setYDir(bool dir) {
+    digitalWrite(YDA, dir);
+    digitalWrite(YDB, !dir);
+}
+
+void homeX() {
+    while (digitalRead(XLIM)) {
+        setXDir(0);
+        ledcWrite(XCHAN, XMINPWM+30);
+    }
+
+    setXDir(1);
+    ledcWrite(XCHAN, XMINPWM + 30);
+    delay(300);
+    ledcWrite(XCHAN, 0);
+}
+
+void homeY() {
+    while (!digitalRead(YSEN)) {
+        setYDir(1);
+        ledcWrite(YCHAN, YMINPWM+30);
+    }
+    y = YSENOFF;
+    ledcWrite(YCHAN, 0);
+}
+
+void penDis() {
+    ps.write(PEN_DIS_ANGLE);
+}
+
+void penUp() {
+    ps.write(PEN_UP_ANGLE);
+}
+
+void penDown() {
+    ps.write(PEN_DOWN_ANGLE);
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinSetup();
+    interruptSetup();
+    delay(10);
+
+    penDis();
+
+    homeX();
+    homeY();
+}
+
+int tx, ty;
+int exl, eyl;
+int ex, ey;
+int dx, dy;
+
+long last = 0;
+long lastPlot = 0;
+
+void controlX() {
+    ex = tx - x;
+    dx = ex-exl;
+    exl = ex;
+    int vel = constrain(XMINPWM + abs(ex)*KPX + dx*KDX, XMINPWM, XMINPWM+60);
+    setXDir(ex > 0);
+
+    if (abs(ex) > 2) {
+        ledcWrite(XCHAN, vel);
+    }
+    else {
+        ledcWrite(XCHAN, 0);
+    }
+
+    // Serial.printf("X: %d, tx: %d, ex: %d, dx: %d, vel: %d, sen: %d \n\r", x, tx, ex, dx, vel, digitalRead(YSEN));
+}
+
+void controlY() {
+    ey = ty - y;
+    dy = ey - eyl;
+    eyl = ey;
+    int vel = constrain(YMINPWM + abs(ey)*KPY + dy*KDY, YMINPWM, YMINPWM+30);
+    setYDir(ey > 2);
+
+    if (abs(ey) > 3) {
+        ledcWrite(YCHAN, vel);
+    }
+    else {
+        ledcWrite(YCHAN, 0);
+    }
+
+    // Serial.printf("Y: %d, ty: %d, ey: %d, dy: %d, vel: %d, sen: %d \n\r", y, ty, ey, dy, vel, digitalRead(YSEN));
+}
+
+struct Point {
+    int x;
+    int y;
+};
+
+Point square[] = {
+    {750, 2460},  // top
+    {900, 2730},  // upper right
+    {900, 3270},  // lower right
+    {750, 3540},  // bottom
+    {600, 3270},  // lower left
+    {600, 2730},  // upper left
+    {750, 2460}
+};
+
+const int numPoints = 7;
+
+const int numIntPoints = 300;
+
+int idx = 0;
+int ip = 0;
+
+bool end = false;
+void loop() {
+
+    if (!end) {
+        int startX = square[idx % numPoints].x;
+        int startY = square[idx % numPoints].y;
+        int endX = square[(idx+1) % numPoints].x;
+        int endY = square[(idx+1) % numPoints].y;
+
+        tx = startX + ((ip % numIntPoints) * (endX- startX))/numIntPoints;
+        ty = startY + ((ip % numIntPoints) * (endY- startY))/numIntPoints;
+
+        controlX();
+        controlY();
+
+        if ((abs(ex) <= 5 && abs(ey) <= 5)) {
+            penDown();
+            ip++;
+            last = micros();
+            if (ip % numIntPoints == 0) {
+                idx++;
+                if (idx == numPoints) {
+                    end = true;
+                }
+            }
+
+            // Serial.printf("start: (%d, %d), end: (%d, %d), target: (%d, %d), ip %d, idx: %d \n\r", startX, startY, endX, endY, tx, ty, ip, idx);
+        }
+
+        // Serial.printf("current: (%d, %d), target: (%d, %d) \n\r", x, y, tx, ty);
+    } 
+    else {
+        penDis();
+        setYDir(1);
+        ledcWrite(YCHAN, YMINPWM+30);
+    }
+
+}
+
+
+
+
+
+
+
+

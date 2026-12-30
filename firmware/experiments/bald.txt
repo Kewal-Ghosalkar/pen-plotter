@@ -1,0 +1,239 @@
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include "pins.h"
+
+#define PEN_DIS_ANGLE 40
+#define PEN_UP_ANGLE 70
+#define PEN_DOWN_ANGLE 90
+
+#define XCHAN 8
+#define YCHAN 9
+
+#define YSENOFF 1769
+
+#define XMINPWM 1
+#define YMINPWM 50
+
+#define KPXV 0.07   // X Velocity Proportional constant
+#define KIXV 0.1   // X Velocity Integral constant
+
+const int pwmFreq = 60;
+const int pwmResolution = 8;
+
+Servo ps;
+
+volatile int x;
+volatile int y;
+volatile long lastX = 1;
+volatile long xdt = 1;
+volatile bool xdir = 0; // 0 = left, 1 = right
+
+float xv = 0.0;                     // X elocity counts/s
+float txv = 100.0;                    // X target velocity counts/s
+float txvo = 100.0;
+float xvei = 0.0;                   // X velcoity error integral
+unsigned long lastXVEIntTime = 0;   // Last time X velcoity error was integrated in us
+
+
+long samples = 0;
+float esum = 0.0;
+
+void IRAM_ATTR xEncIsr() {
+    bool val1, val2;
+    val1 = (bool)(GPIO.in1.val & ((long)1 << (XEA-32)));
+    val2 = (bool)(GPIO.in1.val & ((long)1 << (XEB-32)));
+
+    if (val1 == val2)   {
+        x++;
+        xdir = 1;
+    }
+    else if (val1 != val2) {
+        x--;
+        xdir = 0;
+    }
+
+    long curr = micros();
+    xdt = curr - lastX;
+    lastX = curr;
+
+}
+
+void IRAM_ATTR yEncIsr() {
+    bool val1, val2;
+    val1 = (bool)(GPIO.in1.val & ((long)1 << (YEA-32)));
+    val2 = (bool)(GPIO.in1.val & ((long)1 << (YEB-32)));
+
+    if (val1 == val2)   y--;
+    else if (val1 != val2) y++;
+
+}
+
+void IRAM_ATTR xLimIsr() {
+    x = 0;
+}
+
+void IRAM_ATTR ySenIsr() {
+    y = YSENOFF;
+}
+
+
+void pinSetup() {
+    pinMode(XDA, OUTPUT);
+    pinMode(XDB, OUTPUT);
+    pinMode(YDA, OUTPUT);
+    pinMode(YDB, OUTPUT);
+
+    ledcSetup(XCHAN, pwmFreq, pwmResolution);
+    ledcAttachPin(XSP, XCHAN);
+
+    ledcSetup(YCHAN, pwmFreq, pwmResolution);
+    ledcAttachPin(YSP, YCHAN);
+
+    ps.attach(SRVO);
+
+    pinMode(XEA, INPUT_PULLDOWN);
+    pinMode(XEB, INPUT_PULLDOWN);
+    pinMode(YEA, INPUT);
+    pinMode(YEB, INPUT);
+    pinMode(XLIM, INPUT_PULLUP);
+    pinMode(YSEN, INPUT);
+}
+
+void interruptSetup() {
+    attachInterrupt(digitalPinToInterrupt(XEA), xEncIsr, RISING);
+    attachInterrupt(digitalPinToInterrupt(XLIM), xLimIsr, FALLING);
+
+    attachInterrupt(digitalPinToInterrupt(YEA), yEncIsr, RISING);
+    attachInterrupt(digitalPinToInterrupt(YSEN), ySenIsr, RISING);
+}
+
+// true = forward
+// false = backwards
+void setXDir(bool dir) {
+    digitalWrite(XDA, dir);
+    digitalWrite(XDB, !dir);
+}
+
+// true = forward
+// false = backwards
+void setYDir(bool dir) {
+    digitalWrite(YDA, dir);
+    digitalWrite(YDB, !dir);
+}
+
+void homeX() {
+    while (digitalRead(XLIM)) {
+        setXDir(0);
+        ledcWrite(XCHAN, XMINPWM+40);
+        Serial.println(digitalRead(XLIM));
+    }
+
+    setXDir(1);
+    ledcWrite(XCHAN, XMINPWM + 50);
+    delay(300);
+    ledcWrite(XCHAN, 0);
+}
+
+void homeY() {
+    while (!digitalRead(YSEN)) {
+        setYDir(1);
+        ledcWrite(YCHAN, YMINPWM+30);
+    }
+    y = YSENOFF;
+    ledcWrite(YCHAN, 0);
+}
+
+void penDis() {
+    ps.write(PEN_DIS_ANGLE);
+}
+
+void penUp() {
+    ps.write(PEN_UP_ANGLE);
+}
+
+void penDown() {
+    ps.write(PEN_DOWN_ANGLE);
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinSetup();
+    interruptSetup();
+    delay(10);
+
+    penDis();
+
+    homeX();
+    // homeY();
+
+    lastXVEIntTime = micros();
+}
+
+// void updateVel() {
+
+//     if (ox != x) {
+//         long dt = micros() - lastXVTime;  //In us
+//         lastXVTime = micros();
+//         xv = ((float)(1000000 * (x - ox)))/((float)dt);
+//         ox = x;
+//     }
+//     else {
+//         long dt = micros() - lastXVTime;
+//         if (dt > 100000) {
+//             xv = 0.0;
+//             lastXVTime = micros();
+//             ox = x;
+//         }
+//     }
+
+//     // Serial.printf("x: %d, xv: %f\n\r", x, xv);
+// }
+
+void xVelPWM() {
+    float error = txv - xv;
+    samples++;
+    esum += abs(error);
+    long dt = micros() - lastXVEIntTime;
+    lastXVEIntTime = micros();
+
+   if ((txvo > 0 && txv < 0) || (txvo < 0 && txv > 0)) {
+        xvei = 0;
+        txvo = txv;
+    }
+    xvei += (error * dt)/1000000.0;
+
+    xvei = constrain(xvei, -2000, 2000);
+
+    float pid = KPXV * error + KIXV * xvei;
+    setXDir(pid > 0);
+    int pwm = constrain(XMINPWM + abs((int)pid), 0, 255);
+
+    ledcWrite(XCHAN, pwm);
+
+    Serial.printf("avg: %.1f, x: %d, xv: %.1f, txv: %.1f, error: %.1f xvei: %.1f, pid: %.1f \n\r", esum/((float)samples), x, xv, txv, error, xvei, pid);
+}
+
+unsigned long lastLoop = 0;
+void loop() {
+    float xxv = (1000000.0/xdt);
+    if (!xdir)  xxv = -xxv;
+
+    xv = 0.9*xv + 0.1*xxv;
+
+    if (micros() - lastX > 50000) {
+        xv = 0.0;
+    }
+
+    if (x > 1300) {
+        txv = -100.0;
+    }
+    else if (x < 300) {
+        txv = 100.0;
+    }
+
+    if (micros() - lastLoop > 20000) {
+        xVelPWM();
+        lastLoop = micros();
+    }
+    // Serial.printf("x: %d, xv: %.1f, xdir: %d, dtx: %ld\n\r", x, xv, xdir, xdt);
+}

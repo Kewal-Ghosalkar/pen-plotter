@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+Thumbs.db
+desktop.ini
+~$*.xlsx
